@@ -275,11 +275,8 @@ Em desenvolvimento.
 
 Projeto desenvolvido para fins acadêmicos e/ou de desenvolvimento. As condições de utilização, distribuição e modificação devem seguir as definições estabelecidas pelos responsáveis pelo projeto.
 
-## Correção de alertas, chamados e vínculos de movimentação
+## Correção do erro Realtime de chamados
 
-1. Abra o projeto correto no Supabase e entre em **SQL Editor**.
-2. Execute o arquivo `supabase-migration-fix-alerts-tickets.sql` completo. Ele cria/ajusta as tabelas de alertas e chamados, configura RLS/permissões e solicita a atualização do schema cache da API.
-3. Se a API ainda informar schema cache, aguarde alguns segundos e execute novamente: `NOTIFY pgrst, 'reload schema';`.
-4. Publique os arquivos atualizados do projeto no Netlify. Confirme que as variáveis `SUPABASE_URL` e `SUPABASE_ANON_KEY` estão configuradas no ambiente de deploy.
+O canal de atualizações em tempo real dos chamados agora é controlado por uma referência única. Se a sessão ou o carregamento do backend ocorrer novamente, o canal anterior é removido e um novo canal é criado antes de registrar callbacks. Isso evita adicionar `postgres_changes` depois de `subscribe()` em um canal já inscrito.
 
-O cadastro de produtos agora permite vincular fornecedor; entradas podem registrar fornecedor (ou usar o fornecedor associado ao produto); saídas permitem vincular cliente. Esses vínculos ficam no estado persistido da aplicação (`app_state`).
+Após substituir os arquivos no projeto, publique o deploy novamente. Não é necessário executar SQL apenas para esta correção de ciclo de vida do canal Realtime.

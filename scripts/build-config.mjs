@@ -16,17 +16,18 @@ function loadDotEnv(path = '.env') {
   return out;
 }
 
-const env = { ...loadDotEnv(), ...process.env };
-const url = env.SUPABASE_URL || 'https://vlgkckssqoceimlklmqj.supabase.co';
-const key = env.SUPABASE_PUBLISHABLE_KEY || env.SUPABASE_ANON_KEY || 'sb_publishable_rzMRJd-cROPEqcdnAf6wEQ_1nKqfMz6';
+const env = { ...loadDotEnv('.env'), ...loadDotEnv('.env.local'), ...process.env };
+const url = env.SUPABASE_URL || '';
+const key = env.SUPABASE_PUBLISHABLE_KEY || env.SUPABASE_ANON_KEY || env.SUPABASE_PUBLISHABLE_DEFAULT_KEY || '';
 const support = env.SUPPORT_EMAIL || 'suporte@laraiza.com';
 
 if (!url || !key) {
-  const productionBuild = env.NETLIFY === 'true' || env.CI === 'true' || env.REQUIRE_SUPABASE === 'true';
-  if (productionBuild) {
-    console.error('ERRO: SUPABASE_URL e SUPABASE_PUBLISHABLE_KEY precisam estar configuradas.');
-    process.exit(1);
-  }
+  console.error('ERRO: configure SUPABASE_URL e SUPABASE_PUBLISHABLE_KEY no ambiente de build ou em .env.local.');
+  process.exit(1);
+}
+if (!/^https:\/\//.test(url) || !/^(sb_publishable_|eyJ)/.test(key)) {
+  console.error('ERRO: URL do Supabase ou chave pública em formato inválido.');
+  process.exit(1);
 }
 
 const safe = (value) => JSON.stringify(value);

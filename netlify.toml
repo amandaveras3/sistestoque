@@ -4,9 +4,6 @@
 
 [build.environment]
   NODE_VERSION = "22"
-  # Supabase browser configuration is intentionally generated into the static site.
-  # These values are public client configuration, not server-side secrets.
-  SECRETS_SCAN_OMIT_KEYS = "https://vlgkckssqoceimlklmqj.supabase.co,sb_publishable_rzMRJd-cROPEqcdnAf6wEQ_1nKqfMz6,suporte@laraiza.com"
 
 [[headers]]
   for = "/*"

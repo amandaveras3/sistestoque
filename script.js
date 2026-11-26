@@ -34,6 +34,8 @@
   let saveTimer = null;
   let saving = false;
   let profile = { full_name: "", phone: "", photo_url: "", role: "employee" };
+  let supportRealtimeChannel = null;
+  let supportRealtimeGeneration = 0;
 
   const ROLE_BY_EMAIL = {
     "saulo@laraiza.com": "admin",
@@ -136,11 +138,13 @@
     };
     if (profile.role !== fallbackRole && ROLE_BY_EMAIL[emailKey()]) profile.role = fallbackRole;
     if (!data) {
-      await supabase.from("profiles").upsert({
-        id: currentUser.id, full_name: profile.full_name, phone: profile.phone, photo_url: profile.photo_url, role: profile.role
+      const {error:profileInsertError}=await supabase.from("profiles").upsert({
+        id: currentUser.id, full_name: profile.full_name, phone: profile.phone, photo_url: profile.photo_url
       });
-    } else if (data.role !== profile.role || data.full_name !== profile.full_name) {
-      await supabase.from("profiles").update({full_name: profile.full_name, role: profile.role}).eq("id", currentUser.id);
+      if(profileInsertError) throw profileInsertError;
+    } else if (data.full_name !== profile.full_name) {
+      const {error:profileUpdateError}=await supabase.from("profiles").update({full_name: profile.full_name}).eq("id", currentUser.id);
+      if(profileUpdateError) throw profileUpdateError;
     }
     updateTopProfile();
   }
@@ -165,8 +169,8 @@
     const {data:org,error:orgError}=await supabase.rpc("ensure_my_organization");
     if(orgError) throw orgError;
     organizationId=org;
-    const {data,rowError}=await supabase.from("app_state").select("state,version").eq("organization_id",organizationId).maybeSingle();
-    if(rowError) throw rowError;
+    const {data,error:stateError}=await supabase.from("app_state").select("state,version").eq("organization_id",organizationId).maybeSingle();
+    if(stateError) throw stateError;
     if(data?.state) Object.assign(state,data.state);
     normalize();
     await loadSupportTickets();
@@ -219,17 +223,44 @@
     }
   }
   function setupSupportRealtime() {
-    if (!supabase || !organizationId) return;
-    supabase.channel(`support-${organizationId}`)
-      .on("postgres_changes", {event:"*", schema:"public", table:"support_tickets", filter:`organization_id=eq.${organizationId}`}, async () => {
-        try {
-          await loadSupportTickets();
-          updateNotificationCount();
-          if (currentPage === "Alertas") renderPage();
-          toast("Novo chamado recebido. Confira em Alertas.", "info");
-        } catch (e) { console.error("Falha ao atualizar chamados:", e); }
-      })
-      .subscribe();
+    if (!supabase || !organizationId || !currentUser) return;
+
+    if (supportRealtimeChannel) {
+      const previousChannel = supportRealtimeChannel;
+      supportRealtimeChannel = null;
+      supabase.removeChannel(previousChannel).catch(error => {
+        console.warn("Não foi possível remover o canal Realtime anterior:", error);
+      });
+    }
+
+    const generation = ++supportRealtimeGeneration;
+    const channelName = `support-${organizationId}-${currentUser.id}-${generation}`;
+    const channel = supabase.channel(channelName);
+
+    channel.on("postgres_changes", {
+      event: "*",
+      schema: "public",
+      table: "support_tickets",
+      filter: `organization_id=eq.${organizationId}`
+    }, async () => {
+      if (generation !== supportRealtimeGeneration) return;
+      try {
+        await loadSupportTickets();
+        updateNotificationCount();
+        if (currentPage === "Alertas") renderPage();
+        toast("Chamados atualizados.", "info");
+      } catch (error) {
+        console.error("Falha ao atualizar chamados em tempo real:", error);
+      }
+    });
+
+    supportRealtimeChannel = channel;
+    channel.subscribe((status, error) => {
+      if (generation !== supportRealtimeGeneration) return;
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        console.error("Falha na inscrição Realtime de chamados:", status, error || "");
+      }
+    });
   }
   function priorityLabel(priority) {
     return ({urgent:"Urgente", high:"Alta", normal:"Normal", low:"Baixa"})[priority] || priority || "Normal";
@@ -238,8 +269,9 @@
   async function saveBackend(reason="state_updated") {
     if(!supabase || !organizationId) return;
     saving=true; updateSaveIndicator();
-    const {data:row,error:readError}=await supabase.from("app_state").select("version").eq("organization_id",organizationId).single();
+    const {data:row,error:readError}=await supabase.from("app_state").select("version").eq("organization_id",organizationId).maybeSingle();
     if(readError) { saving=false; updateSaveIndicator(); throw readError; }
+    if(!row) { saving=false; updateSaveIndicator(); throw new Error("Registro app_state não encontrado. Execute novamente o SQL de configuração do Supabase."); }
     const next=(Number(row?.version)||0)+1;
     const {error}=await supabase.from("app_state").update({
       state: JSON.parse(JSON.stringify(state)), version: next, updated_by: currentUser?.id || null
@@ -318,7 +350,6 @@
     if(currentPage==="Dashboard") html=dashboard();
     else if(currentPage==="Produtos") html=crudPage("products","Produtos","Cadastre e acompanhe seus produtos.",[
       {label:"Produto",key:"name"},{label:"Categoria",key:"category",format:x=>categoryName(x.category)},
-      {label:"Fornecedor",key:"supplier_id",format:x=>supplierName(x.supplier_id)},
       {label:"Estoque",key:"stock"},{label:"Preço",key:"price",format:x=>money(x.price)}
     ]);
     else if(currentPage==="Categorias") html=crudPage("categories","Categorias","Organize os produtos por categoria.",[{label:"Nome",key:"name"},{label:"Descrição",key:"description"}]);
@@ -338,8 +369,6 @@
     bindPage();
   }
   function categoryName(id){return state.categories.find(c=>c.id===id)?.name || id || "Sem categoria";}
-  function supplierName(id){return state.suppliers.find(s=>s.id===id)?.name || (id ? "Fornecedor removido" : "—");}
-  function customerName(id){return state.customers.find(c=>c.id===id)?.name || (id ? "Cliente removido" : "—");}
   function stockPage(){
     const low=state.products.filter(p=>parseNumber(p.stock)<=Number(state.settings.lowStockThreshold||5));
     return `<section class="content-section"><div class="page-actions"><div><h2>Estoque</h2><p>Acompanhe quantidades e níveis de reposição.</p></div></div>
@@ -350,8 +379,8 @@
   function movementPage(type){
     const list=state.movements.filter(m=>m.type===type);
     return `<section class="content-section"><div class="page-actions"><div><h2>${type==="in"?"Entradas":"Saídas"}</h2><p>Registre movimentações para manter o saldo atualizado.</p></div><button class="primary-btn" data-action="new-movement" data-type="${type}">+ Registrar ${type==="in"?"entrada":"saída"}</button></div>
-      <div class="panel"><div class="table-wrap"><table><thead><tr><th>Data</th><th>Produto</th><th>Quantidade</th><th>${type==="out"?"Cliente":"Fornecedor"}</th><th>Observação</th></tr></thead><tbody>
-      ${list.length?list.sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).map(m=>`<tr><td>${date(m.created_at)}</td><td>${esc(productName(m.product_id))}</td><td>${m.quantity}</td><td>${esc(type==="out"?customerName(m.customer_id):supplierName(m.supplier_id))}</td><td>${esc(m.note||"—")}</td></tr>`).join(""):`<tr><td colspan="5" class="empty">Nenhuma movimentação.</td></tr>`}
+      <div class="panel"><div class="table-wrap"><table><thead><tr><th>Data</th><th>Produto</th><th>Quantidade</th><th>Observação</th></tr></thead><tbody>
+      ${list.length?list.sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).map(m=>`<tr><td>${date(m.created_at)}</td><td>${esc(productName(m.product_id))}</td><td>${m.quantity}</td><td>${esc(m.note||"—")}</td></tr>`).join(""):`<tr><td colspan="4" class="empty">Nenhuma movimentação.</td></tr>`}
       </tbody></table></div></div></section>`;
   }
   function alertsPage(){
@@ -424,9 +453,8 @@
     openModal(item?"Editar produto":"Novo produto",
       input("name","Nome",item?.name||"","text",true)+
       `<label>Categoria<select name="category"><option value="">Sem categoria</option>${state.categories.map(c=>`<option value="${c.id}" ${item?.category===c.id?"selected":""}>${esc(c.name)}</option>`).join("")}</select></label>`+
-       `<label>Fornecedor<select name="supplier_id"><option value="">Sem fornecedor</option>${state.suppliers.map(s=>`<option value="${esc(s.id)}" ${item?.supplier_id===s.id?"selected":""}>${esc(s.name)}</option>`).join("")}</select></label>`+
       input("stock","Estoque",item?.stock??0,"number",true)+input("cost","Custo",item?.cost??0,"text",true)+input("price","Preço",item?.price??0,"text",true),
-      async f=>{const obj={id:item?.id||uid("prd"),name:String(f.get("name")).trim(),category:f.get("category"),supplier_id:f.get("supplier_id")||null,stock:parseNumber(f.get("stock")),cost:parseNumber(f.get("cost")),price:parseNumber(f.get("price")),updated_at:new Date().toISOString()}; if(item) Object.assign(item,obj); else state.products.push({...obj,created_at:new Date().toISOString()}); queueSave("product");renderPage(); updateNotificationCount();});
+      async f=>{const name=String(f.get("name")||"").trim();const stock=Number(f.get("stock"));const cost=parseNumber(f.get("cost"));const price=parseNumber(f.get("price"));if(!name)throw new Error("Informe o nome do produto.");if(!Number.isFinite(stock)||stock<0)throw new Error("O estoque deve ser um número igual ou maior que zero.");if(cost<0||price<0)throw new Error("Custo e preço não podem ser negativos.");const duplicate=state.products.some(p=>p.id!==item?.id&&p.name.trim().toLowerCase()===name.toLowerCase());if(duplicate)throw new Error("Já existe um produto com esse nome.");const obj={id:item?.id||uid("prd"),name,category:f.get("category"),stock,cost,price,updated_at:new Date().toISOString()}; if(item) Object.assign(item,obj); else state.products.push({...obj,created_at:new Date().toISOString()}); queueSave("product");renderPage(); updateNotificationCount();});
   }
   function genericModal(kind,item){
     const specs={categories:[["name","Nome"],["description","Descrição"]],suppliers:[["name","Nome"],["document","CPF/CNPJ"],["contact","Contato"],["email","E-mail"]],customers:[["name","Nome"],["document","CPF/CNPJ"],["phone","Telefone"],["email","E-mail"]]}[kind];
@@ -438,10 +466,9 @@
   function movementModal(type){
     if(!state.products.length){toast("Cadastre um produto primeiro.","error");return;}
     openModal(type==="in"?"Registrar entrada":"Registrar saída",
-      `<label>Produto<select name="product_id" required>${state.products.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${parseNumber(p.stock)})</option>`).join("")}</select></label>`+
-      (type==="out"?`<label>Cliente<select name="customer_id" required><option value="">Selecione o cliente</option>${state.customers.map(c=>`<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}</select></label>`:`<label>Fornecedor<select name="supplier_id"><option value="">Usar fornecedor do produto</option>${state.suppliers.map(s=>`<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")}</select></label>`)+
+      `<label>Produto<select name="product_id" required>${state.products.map(p=>`<option value="${p.id}">${esc(p.name)} (${parseNumber(p.stock)})</option>`).join("")}</select></label>`+
       input("quantity","Quantidade","1","number",true)+input("note","Observação","","text"),
-      async f=>{const p=state.products.find(x=>x.id===f.get("product_id"));const q=Math.max(0,parseNumber(f.get("quantity")));if(!p||q<=0)throw new Error("Informe uma quantidade válida.");if(type==="out"&&!f.get("customer_id"))throw new Error("Selecione o cliente da saída.");if(type==="out"&&q>Number(parseNumber(p.stock)))throw new Error("Quantidade maior que o estoque disponível.");p.stock=Number(parseNumber(p.stock))+(type==="in"?q:-q);state.movements.push({id:uid("mov"),type,product_id:p.id,customer_id:type==="out"?f.get("customer_id"):null,supplier_id:type==="in"?(f.get("supplier_id")||p.supplier_id||null):null,quantity:q,note:String(f.get("note")||"").trim(),created_at:new Date().toISOString()});queueSave("movement");renderPage(); updateNotificationCount();});
+      async f=>{const p=state.products.find(x=>x.id===f.get("product_id"));const q=Math.max(0,parseNumber(f.get("quantity")));if(!p||q<=0)throw new Error("Informe uma quantidade válida.");if(type==="out"&&q>Number(parseNumber(p.stock)))throw new Error("Quantidade maior que o estoque disponível.");p.stock=Number(parseNumber(p.stock))+(type==="in"?q:-q);state.movements.push({id:uid("mov"),type,product_id:p.id,quantity:q,note:String(f.get("note")||"").trim(),created_at:new Date().toISOString()});queueSave("movement");renderPage(); updateNotificationCount();});
   }
 
   function alertModal(){
@@ -639,12 +666,65 @@
     const auth=$("#authScreen"), app=$("#app");
     const showAuth=()=>{auth.hidden=false;app.style.display="none"};
     const showApp=()=>{auth.hidden=true;app.style.display="flex";renderNav();renderPage();updateSaveIndicator()};
-    $("#showRegister").onclick=()=>{$("#loginForm").hidden=true;$("#registerForm").hidden=false};
-    $("#showLogin").onclick=()=>{$("#loginForm").hidden=false;$("#registerForm").hidden=true};
-    $("#loginForm").addEventListener("submit",async e=>{e.preventDefault();setAuthMessage("Entrando…");if(!supabase){setAuthMessage("Supabase não configurado. Configure as variáveis no Netlify.","error");return}const email=$("#loginEmail")?.value?.trim();const password=$("#loginPassword")?.value||"";if(!email||!password){setAuthMessage("Informe o e-mail e a senha.","error");return}const {error}=await supabase.auth.signInWithPassword({email,password});if(error)setAuthMessage(error.message,"error")});
-    $("#registerForm").addEventListener("submit",async e=>{e.preventDefault();const name=$("#registerName")?.value?.trim();const email=$("#registerEmail")?.value?.trim();const password=$("#registerPassword")?.value||"";const passwordConfirm=$("#registerPasswordConfirm")?.value||"";if(password!==passwordConfirm){setAuthMessage("As senhas não coincidem.","error");return}if(!supabase){setAuthMessage("Supabase não configurado.","error");return}if(!email||!password){setAuthMessage("Informe o e-mail e a senha.","error");return}const {error}=await supabase.auth.signUp({email,password,options:{data:{full_name:name}}});if(error)setAuthMessage(error.message,"error");else setAuthMessage("Conta criada. Verifique seu e-mail se a confirmação estiver habilitada.","success")});
-    if(supabase)supabase.auth.onAuthStateChange(async(_event,session)=>{if(session){try{currentUser=session.user;await loadBackend();showApp()}catch(err){console.error(err);setAuthMessage("Erro ao carregar seus dados: "+err.message,"error")}}else{currentUser=null;organizationId=null;showAuth()}});
-    else showAuth();
+    $("#showRegister").onclick=()=>{$("#loginForm").hidden=true;$("#registerForm").hidden=false;setAuthMessage("")};
+    $("#showLogin").onclick=()=>{$("#loginForm").hidden=false;$("#registerForm").hidden=true;setAuthMessage("")};
+    $("#loginForm").addEventListener("submit",async e=>{
+      e.preventDefault();
+      const submit=e.currentTarget.querySelector('[type="submit"]');
+      const email=$("#loginEmail")?.value?.trim().toLowerCase();
+      const password=$("#loginPassword")?.value||"";
+      if(!supabase){setAuthMessage("Supabase não configurado. Verifique as variáveis de ambiente do Netlify.","error");return}
+      if(!email||!password){setAuthMessage("Informe o e-mail e a senha.","error");return}
+      submit.disabled=true; setAuthMessage("Validando acesso…");
+      try{
+        const {error}=await supabase.auth.signInWithPassword({email,password});
+        if(error) throw error;
+      }catch(error){
+        console.error("Falha no login:",error);
+        setAuthMessage(authErrorMessage(error),"error");
+      }finally{submit.disabled=false}
+    });
+    $("#registerForm").addEventListener("submit",async e=>{
+      e.preventDefault();
+      const name=$("#registerName")?.value?.trim();
+      const email=$("#registerEmail")?.value?.trim().toLowerCase();
+      const password=$("#registerPassword")?.value||"";
+      const passwordConfirm=$("#registerPasswordConfirm")?.value||"";
+      if(password!==passwordConfirm){setAuthMessage("As senhas não coincidem.","error");return}
+      if(password.length<8){setAuthMessage("A senha deve ter pelo menos 8 caracteres.","error");return}
+      if(!supabase){setAuthMessage("Supabase não configurado. Verifique as variáveis de ambiente.","error");return}
+      if(!name||!email||!password){setAuthMessage("Preencha todos os campos.","error");return}
+      const submit=e.currentTarget.querySelector('[type="submit"]'); submit.disabled=true;
+      try{
+        const {data,error}=await supabase.auth.signUp({email,password,options:{data:{full_name:name}}});
+        if(error) throw error;
+        setAuthMessage(data.session?"Conta criada e acesso liberado.":"Conta criada. Confirme seu e-mail para entrar.","success");
+      }catch(error){console.error("Falha no cadastro:",error);setAuthMessage(authErrorMessage(error),"error")}
+      finally{submit.disabled=false}
+    });
+    if(supabase){
+      let handledSession="";
+      supabase.auth.onAuthStateChange((_event,session)=>{
+        const sessionKey=session?.user?.id||"signed-out";
+        if(sessionKey===handledSession) return;
+        handledSession=sessionKey;
+        // Defer Supabase queries until the auth callback releases its internal lock.
+        setTimeout(async()=>{
+          if(session){
+            try{currentUser=session.user;await loadBackend();showApp()}
+            catch(error){console.error("Falha ao carregar a conta:",error);setAuthMessage("Login realizado, mas houve erro ao carregar os dados: "+(error.message||"verifique as permissões e o SQL do Supabase"),"error");showAuth()}
+          }else{currentUser=null;organizationId=null;profile={full_name:"",phone:"",photo_url:"",role:"employee"};showAuth()}
+        },0);
+      });
+    }else showAuth();
+  }
+  function authErrorMessage(error){
+    const message=String(error?.message||"");
+    if(/invalid login credentials/i.test(message)) return "E-mail ou senha incorretos. Confira os dados ou redefina sua senha.";
+    if(/email not confirmed/i.test(message)) return "Confirme seu e-mail pelo link enviado pelo Supabase antes de entrar.";
+    if(/too many requests/i.test(message)) return "Muitas tentativas. Aguarde alguns minutos e tente novamente.";
+    if(/failed to fetch|network/i.test(message)) return "Não foi possível conectar ao Supabase. Verifique a URL, a chave pública e sua conexão.";
+    return message||"Não foi possível autenticar. Tente novamente.";
   }
   function setAuthMessage(m,type="info"){const e=$("#authMessage");e.textContent=m;e.className=`auth-message ${type}`;}
   async function logout(){if(supabase)await supabase.auth.signOut();else location.reload();}
@@ -681,8 +761,6 @@
     try{
       initInlineIcons();
       setupGlobal(); setupAuth();
-      const ok=await loadBackend().catch(()=>false);
-      if(ok){renderNav();renderPage()}
       updateSaveIndicator();
     }catch(e){console.error(e);toast("Erro ao inicializar o sistema.","error")}
   }

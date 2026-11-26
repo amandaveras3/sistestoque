@@ -1,4 +1,3 @@
--- Lara Iza — schema de produção
 create extension if not exists pgcrypto;
 
 create table if not exists public.profiles (
@@ -155,6 +154,17 @@ begin
   values(org_id,auth.uid(),desired_role)
   on conflict(organization_id,user_id) do update set role=excluded.role;
 
+  -- Garante que organizações antigas também tenham o registro de estado inicial.
+  insert into public.app_state(organization_id,state,updated_by)
+  values (org_id, jsonb_build_object(
+    'schemaVersion',3,'categories',jsonb_build_array(),'products',jsonb_build_array(),
+    'suppliers',jsonb_build_array(),'customers',jsonb_build_array(),
+    'movements',jsonb_build_array(),'supportTickets',jsonb_build_array(),
+    'supportReplies',jsonb_build_array(),'alerts',jsonb_build_array(),
+    'settings',jsonb_build_object('lowStockThreshold',5)
+  ), auth.uid())
+  on conflict (organization_id) do nothing;
+
   return org_id;
 end;
 $$;
@@ -236,7 +246,11 @@ create policy alerts_member_update on public.alerts for update using(public.is_o
 
 grant execute on function public.ensure_my_organization() to authenticated;
 grant execute on function public.role_for_email(text) to authenticated;
-grant select,insert,update on public.profiles to authenticated;
+-- O navegador não pode promover a própria conta alterando profiles.role.
+revoke insert,update on public.profiles from authenticated;
+grant select on public.profiles to authenticated;
+grant insert (id,full_name,phone,photo_url) on public.profiles to authenticated;
+grant update (full_name,phone,photo_url) on public.profiles to authenticated;
 grant select on public.organizations,public.organization_members,public.audit_log to authenticated;
 grant select,insert,update on public.app_state to authenticated;
 grant select,update on public.support_tickets to authenticated;
